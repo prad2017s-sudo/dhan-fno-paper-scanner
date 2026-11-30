@@ -150,6 +150,17 @@ def find_signal(ohlc, month_start, last_date):
                     price = float(candle_close)
 
                     if 100 < price < 2000:
+                        # Signal ke baad agar kisi bhi completed candle ka
+                        # close 200 EMA ke neeche/ बराबर चला गया, तो यह setup
+                        # invalid है और stock list में नहीं दिखेगा.
+                        later_closes = close.iloc[i + 1:]
+                        later_emas = ema200.iloc[i + 1:]
+
+                        if (later_closes <= later_emas).any():
+                            break
+
+                        # Signal red candle ke baad bhi latest completed
+                        # candle 200 EMA ke upar rehni chahiye.
                         return {
                             "Cross Date": ohlc.index[cross_i].strftime("%d-%m-%Y"),
                             "Signal Date": ohlc.index[i].strftime("%d-%m-%Y"),
