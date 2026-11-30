@@ -295,6 +295,72 @@ if st.button("SCAN ALL NSE SHARES", type="primary"):
         st.error(f"स्कैन शुरू नहीं हो पाया: {error}")
 
 
+
+# ---------------- 1-Hour / 30-Day Close Price History ----------------
+
+st.divider()
+st.subheader("किसी शेयर का पिछले 30 दिनों का 1-Hour Close Price")
+st.caption("NSE Symbol डालें, जैसे RELIANCE, TCS, INFY आदि।")
+
+hourly_symbol = st.text_input(
+    "NSE Symbol",
+    value="",
+    placeholder="उदाहरण: RELIANCE",
+    key="hourly_symbol_input",
+).strip().upper()
+
+if st.button("GET 30 DAYS HOURLY DATA"):
+    if not hourly_symbol:
+        st.warning("पहले NSE Symbol डालें।")
+    else:
+        ticker = hourly_symbol if hourly_symbol.endswith(".NS") else f"{hourly_symbol}.NS"
+        try:
+            with st.spinner(f"{ticker} का 1-Hour डेटा डाउनलोड हो रहा है..."):
+                hourly_data = yf.download(
+                    tickers=ticker,
+                    period="30d",
+                    interval="1h",
+                    auto_adjust=False,
+                    progress=False,
+                    threads=False,
+                )
+
+            if hourly_data is None or hourly_data.empty:
+                st.error("इस Symbol का 1-Hour डेटा नहीं मिला। Symbol जाँचें।")
+            else:
+                if isinstance(hourly_data.columns, pd.MultiIndex):
+                    if ticker in hourly_data.columns.get_level_values(0):
+                        hourly_data = hourly_data[ticker]
+                    elif ticker in hourly_data.columns.get_level_values(1):
+                        hourly_data = hourly_data.xs(ticker, axis=1, level=1)
+
+                if "Close" not in hourly_data.columns:
+                    st.error("डाउनलोड किए गए डेटा में Close Price उपलब्ध नहीं है।")
+                else:
+                    hourly_result = pd.DataFrame({
+                        "Date": pd.to_datetime(hourly_data.index).strftime("%d-%m-%Y"),
+                        "Time": pd.to_datetime(hourly_data.index).strftime("%H:%M"),
+                        "Close Price": pd.to_numeric(
+                            hourly_data["Close"], errors="coerce"
+                        ).values,
+                    }).dropna(subset=["Close Price"])
+
+                    hourly_result["Close Price"] = hourly_result["Close Price"].round(2)
+                    st.success(
+                        f"{hourly_symbol}: {len(hourly_result)} hourly candles मिलीं।"
+                    )
+                    st.dataframe(hourly_result, use_container_width=True, hide_index=True)
+
+                    hourly_csv = hourly_result.to_csv(index=False).encode("utf-8-sig")
+                    st.download_button(
+                        "Download 1-Hour Close Price CSV",
+                        data=hourly_csv,
+                        file_name=f"{hourly_symbol}_30_Days_1H_Close.csv",
+                        mime="text/csv",
+                    )
+        except Exception as error:
+            st.error(f"Hourly डेटा डाउनलोड नहीं हो पाया: {error}")
+
 if "ema_results" in st.session_state:
     results = st.session_state["ema_results"]
     failed_symbols = st.session_state.get("ema_failed", [])
