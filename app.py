@@ -7,10 +7,11 @@ import requests
 import streamlit as st
 import yfinance as yf
 
-st.set_page_config(page_title="NSE 200 EMA Scanner", layout="wide")
-st.title("NSE Shares - 200 EMA Daily Scanner")
+st.set_page_config(page_title="NSE 200 EMA Green-Red Scanner", layout="wide")
+st.title("NSE Shares - 200 EMA Green/Red Daily Scanner")
 st.caption(
-    "इस महीने Daily candle पर 200 EMA के नीचे से ऊपर पहली बार बंद हुए शेयर"
+    "इस महीने 200 EMA के ऊपर आने के बाद 1 से 5 Green candles "
+    "और फिर पहली Red candle बंद होने पर शेयर दिखेंगे।"
 )
 
 
@@ -30,7 +31,7 @@ def get_nse_stocks():
 
     required = {"SYMBOL", "NAME OF COMPANY"}
     if not required.issubset(stocks.columns):
-        raise ValueError("NSE CSV में जरूरी SYMBOL / NAME OF COMPANY कॉलम नहीं मिले।")
+        raise ValueError("NSE CSV में SYMBOL / NAME OF COMPANY कॉलम नहीं मिले।")
 
     stocks["SYMBOL"] = stocks["SYMBOL"].astype(str).str.strip()
     stocks["NAME OF COMPANY"] = stocks["NAME OF COMPANY"].astype(str).str.strip()
@@ -42,8 +43,8 @@ def get_nse_stocks():
     return stocks.drop_duplicates("SYMBOL")[["SYMBOL", "NAME OF COMPANY"]]
 
 
-def extract_close(batch_data, ticker):
-    """एक ticker का Close series निकालता है; yfinance के दोनों column formats संभालता है."""
+def extract_ohlc(batch_data, ticker):
+    """yfinance के single तथा MultiIndex दोनों formats से OHLC निकालें."""
     if batch_data is None or batch_data.empty:
         return None
 
@@ -58,52 +59,124 @@ def extract_close(batch_data, ticker):
                 one_stock = batch_data.xs(ticker, axis=1, level=1)
             else:
                 return None
-
-            if "Close" not in one_stock.columns:
-                return None
-            close = one_stock["Close"]
         else:
-            if "Close" not in batch_data.columns:
-                return None
-            close = batch_data["Close"]
+            one_stock = batch_data
 
-        close = pd.to_numeric(close, errors="coerce").dropna()
-        if close.empty:
+        if not {"Open", "Close"}.issubset(one_stock.columns):
             return None
 
-        close.index = pd.to_datetime(close.index)
-        if close.index.tz is not None:
-            close.index = close.index.tz_localize(None)
+        ohlc = one_stock[["Open", "Close"]].copy()
+        ohlc["Open"] = pd.to_numeric(ohlc["Open"], errors="coerce")
+        ohlc["Close"] = pd.to_numeric(ohlc["Close"], errors="coerce")
+        ohlc = ohlc.dropna()
 
-        return close.sort_index()
+        if ohlc.empty:
+            return None
+
+        ohlc.index = pd.to_datetime(ohlc.index)
+        if ohlc.index.tz is not None:
+            ohlc.index = ohlc.index.tz_localize(None)
+
+        return ohlc.sort_index()
+
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
 
 
 def last_completed_date():
-    """भारतीय बाजार के 15:30 से पहले आज की candle को अधूरा मानकर छोड़ता है."""
+    """भारत में 15:30 से पहले आज की Daily candle को अधूरा मानें."""
     now = pd.Timestamp.now(tz="Asia/Kolkata")
-    today = now.normalize()
-
     if now.time() < dt_time(15, 30):
-        return (today - pd.Timedelta(days=1)).date()
+        return (now.normalize() - pd.Timedelta(days=1)).date()
+    return now.date()
 
-    return today.date()
+
+def find_signal(ohlc, month_start, last_date):
+    """
+    इस महीने EMA के नीचे/बराबर से ऊपर crossover खोजें।
+    Crossover candle सहित 1-5 लगातार green candles के बाद
+    पहली red candle चाहिए। Red candle का close भी EMA के ऊपर हो।
+    """
+    if ohlc is None or len(ohlc) < 200:
+        return None
+
+    ohlc = ohlc.loc[
+        [index.date() <= last_date for index in ohlc.index]
+    ].copy()
+
+    if len(ohlc) < 200:
+        return None
+
+    close = ohlc["Close"]
+    open_price = ohlc["Open"]
+
+    ema200 = close.ewm(
+        span=200,
+        adjust=False,
+        min_periods=200,
+    ).mean()
+
+    crossed_above = (close > ema200) & (
+        close.shift(1) <= ema200.shift(1)
+    )
+
+    month_cross_indices = [
+        i for i, candle_date in enumerate(ohlc.index)
+        if month_start <= candle_date.date() <= last_date
+        and bool(crossed_above.iloc[i])
+    ]
+
+    for cross_i in month_cross_indices:
+        green_count = 0
+
+        for i in range(cross_i, len(ohlc)):
+            candle_open = open_price.iloc[i]
+            candle_close = close.iloc[i]
+            candle_ema = ema200.iloc[i]
+
+            if pd.isna(candle_ema) or candle_close <= candle_ema:
+                break
+
+            # Green candle
+            if candle_close > candle_open:
+                green_count += 1
+
+                if green_count > 5:
+                    break
+
+            # First Red candle after 1-5 green candles
+            elif candle_close < candle_open:
+                if 1 <= green_count <= 5:
+                    price = float(candle_close)
+
+                    if 100 < price < 2000:
+                        return {
+                            "Cross Date": ohlc.index[cross_i].strftime("%d-%m-%Y"),
+                            "Signal Date": ohlc.index[i].strftime("%d-%m-%Y"),
+                            "Green Candles": green_count,
+                            "Close Price": round(price, 2),
+                            "200 EMA": round(float(candle_ema), 2),
+                        }
+                break
+
+            # Doji candle: sequence ends
+            else:
+                break
+
+    return None
 
 
 def scan_stocks(stocks, progress_bar, status_text):
     results = []
     failed = []
 
-    symbol_to_name = dict(
-        zip(stocks["SYMBOL"], stocks["NAME OF COMPANY"])
-    )
+    name_map = dict(zip(stocks["SYMBOL"], stocks["NAME OF COMPANY"]))
     symbols = [f"{symbol}.NS" for symbol in stocks["SYMBOL"].tolist()]
 
-    today_ist = pd.Timestamp.now(tz="Asia/Kolkata")
+    now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
     month_start = pd.Timestamp(
-        year=today_ist.year,
-        month=today_ist.month,
+        year=now_ist.year,
+        month=now_ist.month,
         day=1,
     ).date()
     last_date = last_completed_date()
@@ -135,52 +208,22 @@ def scan_stocks(stocks, progress_bar, status_text):
 
         for ticker in batch:
             symbol = ticker.removesuffix(".NS")
+
             try:
-                close = extract_close(batch_data, ticker)
+                ohlc = extract_ohlc(batch_data, ticker)
+                signal = find_signal(ohlc, month_start, last_date)
 
-                if close is None or len(close) < 200:
-                    failed.append(symbol)
-                    continue
-
-                # केवल पूरी हो चुकी Daily candles रखें
-                close = close.loc[
-                    [index.date() <= last_date for index in close.index]
-                ]
-
-                if len(close) < 200:
-                    failed.append(symbol)
-                    continue
-
-                ema200 = close.ewm(
-                    span=200,
-                    adjust=False,
-                    min_periods=200,
-                ).mean()
-
-                # पिछली candle EMA के बराबर/नीचे और मौजूदा candle EMA के ऊपर
-                crossed_up = (close > ema200) & (
-                    close.shift(1) <= ema200.shift(1)
-                )
-
-                month_crosses = crossed_up.loc[
-                    [
-                        month_start <= index.date() <= last_date
-                        for index in crossed_up.index
-                    ]
-                ]
-                cross_dates = month_crosses[month_crosses].index
-
-                if len(cross_dates) > 0:
-                    first_cross = cross_dates[0]
+                if signal is not None:
                     results.append(
                         {
                             "NSE Symbol": symbol,
-                            "Share Name": symbol_to_name.get(symbol, ""),
-                            "Cross Date": first_cross.strftime("%d-%m-%Y"),
-                            "Close Price": round(float(close.loc[first_cross]), 2),
-                            "200 EMA": round(float(ema200.loc[first_cross]), 2),
+                            "Share Name": name_map.get(symbol, ""),
+                            **signal,
                         }
                     )
+
+                if ohlc is None or len(ohlc) < 200:
+                    failed.append(symbol)
 
             except Exception:
                 failed.append(symbol)
@@ -188,20 +231,20 @@ def scan_stocks(stocks, progress_bar, status_text):
         progress_bar.progress(batch_number / total_batches)
         time.sleep(1)
 
-    result_df = pd.DataFrame(
-        results,
-        columns=[
-            "NSE Symbol",
-            "Share Name",
-            "Cross Date",
-            "Close Price",
-            "200 EMA",
-        ],
-    )
+    columns = [
+        "NSE Symbol",
+        "Share Name",
+        "Cross Date",
+        "Signal Date",
+        "Green Candles",
+        "Close Price",
+        "200 EMA",
+    ]
+    result_df = pd.DataFrame(results, columns=columns)
 
     if not result_df.empty:
         result_df = result_df.sort_values(
-            "Cross Date", ascending=False
+            "Signal Date", ascending=False
         ).reset_index(drop=True)
 
     return result_df, sorted(set(failed))
@@ -238,11 +281,11 @@ if "ema_results" in st.session_state:
     failed_symbols = st.session_state.get("ema_failed", [])
 
     st.divider()
-    st.subheader("इस महीने 200 EMA के ऊपर पहली बार बंद हुए शेयर")
+    st.subheader("200 EMA Green/Red Signal Shares")
     st.metric("Matching shares", len(results))
 
     if results.empty:
-        st.info("इस महीने कोई शेयर इस शर्त पर नहीं मिला।")
+        st.info("अभी इस महीने आपकी सभी शर्तों से मेल खाता शेयर नहीं मिला।")
     else:
         st.dataframe(results, use_container_width=True, hide_index=True)
 
@@ -250,7 +293,7 @@ if "ema_results" in st.session_state:
         st.download_button(
             "Download CSV (Excel में खुलेगी)",
             data=csv_data,
-            file_name="NSE_200_EMA_Monthly_Crossovers.csv",
+            file_name="NSE_200_EMA_Green_Red_Scanner.csv",
             mime="text/csv",
         )
 
