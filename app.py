@@ -62,12 +62,13 @@ def extract_ohlc(batch_data, ticker):
         else:
             one_stock = batch_data
 
-        if not {"Open", "Close"}.issubset(one_stock.columns):
+        if not {"Open", "Close", "Volume"}.issubset(one_stock.columns):
             return None
 
-        ohlc = one_stock[["Open", "Close"]].copy()
+        ohlc = one_stock[["Open", "Close", "Volume"]].copy()
         ohlc["Open"] = pd.to_numeric(ohlc["Open"], errors="coerce")
         ohlc["Close"] = pd.to_numeric(ohlc["Close"], errors="coerce")
+        ohlc["Volume"] = pd.to_numeric(ohlc["Volume"], errors="coerce")
         ohlc = ohlc.dropna()
 
         if ohlc.empty:
@@ -109,6 +110,11 @@ def find_signal(ohlc, month_start, last_date):
 
     close = ohlc["Close"]
     open_price = ohlc["Open"]
+    volume = ohlc["Volume"]
+
+    # Latest completed daily candle का volume कम-से-कम 1 लाख होना चाहिए.
+    if volume.empty or int(volume.iloc[-1]) < 100000:
+        return None
 
     ema200 = close.ewm(
         span=200,
@@ -167,6 +173,7 @@ def find_signal(ohlc, month_start, last_date):
                             "Green Candles": green_count,
                             "Close Price": round(price, 2),
                             "200 EMA": round(float(candle_ema), 2),
+                            "Latest Daily Volume": int(volume.iloc[-1]),
                         }
                 break
 
@@ -250,6 +257,7 @@ def scan_stocks(stocks, progress_bar, status_text):
         "Green Candles",
         "Close Price",
         "200 EMA",
+        "Latest Daily Volume",
     ]
     result_df = pd.DataFrame(results, columns=columns)
 
