@@ -7,11 +7,11 @@ import requests
 import streamlit as st
 import yfinance as yf
 
-st.set_page_config(page_title="NSE 200 EMA Green-Red Scanner", layout="wide")
-st.title("NSE Shares - 200 EMA Green/Red Daily Scanner")
+st.set_page_config(page_title="NSE 200 EMA Daily & Weekly Scanner", layout="wide")
+st.title("NSE Shares - 200 EMA Daily & Weekly Scanner")
 st.caption(
-    "इस महीने 200 EMA के ऊपर आने के बाद 1 से 5 Green candles "
-    "और फिर पहली Red candle बंद होने पर शेयर दिखेंगे।"
+    "Daily और Weekly दोनों में: इस महीने 200 EMA के ऊपर crossover, "
+    "उसके बाद 1 से 5 Green candles और फिर पहली Red candle।"
 )
 
 
@@ -66,9 +66,8 @@ def extract_ohlc(batch_data, ticker):
             return None
 
         ohlc = one_stock[["Open", "Close", "Volume"]].copy()
-        ohlc["Open"] = pd.to_numeric(ohlc["Open"], errors="coerce")
-        ohlc["Close"] = pd.to_numeric(ohlc["Close"], errors="coerce")
-        ohlc["Volume"] = pd.to_numeric(ohlc["Volume"], errors="coerce")
+        for column in ["Open", "Close", "Volume"]:
+            ohlc[column] = pd.to_numeric(ohlc[column], errors="coerce")
         ohlc = ohlc.dropna()
 
         if ohlc.empty:
@@ -84,7 +83,7 @@ def extract_ohlc(batch_data, ticker):
         return None
 
 
-def last_completed_date():
+def last_completed_daily_date():
     """भारत में 15:30 से पहले आज की Daily candle को अधूरा मानें."""
     now = pd.Timestamp.now(tz="Asia/Kolkata")
     if now.time() < dt_time(15, 30):
@@ -92,27 +91,41 @@ def last_completed_date():
     return now.date()
 
 
-def find_signal(ohlc, month_start, last_date):
+def last_completed_week_start():
+    """शुक्रवार 15:30 के बाद चालू सप्ताह पूरा मानें; उससे पहले पिछला सप्ताह लें."""
+    now = pd.Timestamp.now(tz="Asia/Kolkata")
+    monday = now.normalize() - pd.Timedelta(days=now.weekday())
+
+    # Monday=0 ... Friday=4. Friday close के बाद weekly candle पूरी है.
+    if now.weekday() < 4 or (
+        now.weekday() == 4 and now.time() < dt_time(15, 30)
+    ):
+        monday = monday - pd.Timedelta(days=7)
+
+    return monday.date()
+
+
+def find_signal(ohlc, month_start, last_date, min_candles=200):
     """
     इस महीने EMA के नीचे/बराबर से ऊपर crossover खोजें।
     Crossover candle सहित 1-5 लगातार green candles के बाद
     पहली red candle चाहिए। Red candle का close भी EMA के ऊपर हो।
     """
-    if ohlc is None or len(ohlc) < 200:
+    if ohlc is None or len(ohlc) < min_candles:
         return None
 
     ohlc = ohlc.loc[
         [index.date() <= last_date for index in ohlc.index]
     ].copy()
 
-    if len(ohlc) < 200:
+    if len(ohlc) < min_candles:
         return None
 
     close = ohlc["Close"]
     open_price = ohlc["Open"]
     volume = ohlc["Volume"]
 
-    # Latest completed daily candle का volume कम-से-कम 1 लाख होना चाहिए.
+    # Latest completed candle का volume कम-से-कम 1 लाख होना चाहिए.
     if volume.empty or int(volume.iloc[-1]) < 100000:
         return None
 
@@ -146,34 +159,29 @@ def find_signal(ohlc, month_start, last_date):
             # Green candle
             if candle_close > candle_open:
                 green_count += 1
-
                 if green_count > 5:
                     break
 
-            # First Red candle after 1-5 green candles
+            # पहली Red candle, 1-5 Green candles के बाद
             elif candle_close < candle_open:
                 if 1 <= green_count <= 5:
                     price = float(candle_close)
 
                     if 100 < price < 2000:
-                        # Signal ke baad agar kisi bhi completed candle ka
-                        # close 200 EMA ke neeche/ बराबर चला गया, तो यह setup
-                        # invalid है और stock list में नहीं दिखेगा.
                         later_closes = close.iloc[i + 1:]
                         later_emas = ema200.iloc[i + 1:]
 
+                        # Signal के बाद EMA के नीचे close हुआ तो setup invalid.
                         if (later_closes <= later_emas).any():
                             break
 
-                        # Signal red candle ke baad bhi latest completed
-                        # candle 200 EMA ke upar rehni chahiye.
                         return {
                             "Cross Date": ohlc.index[cross_i].strftime("%d-%m-%Y"),
                             "Signal Date": ohlc.index[i].strftime("%d-%m-%Y"),
                             "Green Candles": green_count,
                             "Close Price": round(price, 2),
                             "200 EMA": round(float(candle_ema), 2),
-                            "Latest Daily Volume": int(volume.iloc[-1]),
+                            "Latest Volume": int(volume.iloc[-1]),
                         }
                 break
 
@@ -184,7 +192,7 @@ def find_signal(ohlc, month_start, last_date):
     return None
 
 
-def scan_stocks(stocks, progress_bar, status_text):
+def scan_stocks(stocks, progress_bar, status_text, interval, period, last_date):
     results = []
     failed = []
 
@@ -197,7 +205,6 @@ def scan_stocks(stocks, progress_bar, status_text):
         month=now_ist.month,
         day=1,
     ).date()
-    last_date = last_completed_date()
 
     batch_size = 35
     total_batches = (len(symbols) + batch_size - 1) // batch_size
@@ -205,17 +212,17 @@ def scan_stocks(stocks, progress_bar, status_text):
     for batch_number, start in enumerate(
         range(0, len(symbols), batch_size), start=1
     ):
-        batch = symbols[start : start + batch_size]
+        batch = symbols[start:start + batch_size]
         status_text.info(
-            f"Scanning batch {batch_number}/{total_batches} "
+            f"Scanning {interval} batch {batch_number}/{total_batches} "
             f"({len(batch)} shares)"
         )
 
         try:
             batch_data = yf.download(
                 tickers=batch,
-                period="2y",
-                interval="1d",
+                period=period,
+                interval=interval,
                 auto_adjust=True,
                 group_by="ticker",
                 threads=True,
@@ -226,19 +233,18 @@ def scan_stocks(stocks, progress_bar, status_text):
 
         for ticker in batch:
             symbol = ticker.removesuffix(".NS")
-
             try:
                 ohlc = extract_ohlc(batch_data, ticker)
-                signal = find_signal(ohlc, month_start, last_date)
+                signal = find_signal(
+                    ohlc, month_start, last_date, min_candles=200
+                )
 
                 if signal is not None:
-                    results.append(
-                        {
-                            "NSE Symbol": symbol,
-                            "Share Name": name_map.get(symbol, ""),
-                            **signal,
-                        }
-                    )
+                    results.append({
+                        "NSE Symbol": symbol,
+                        "Share Name": name_map.get(symbol, ""),
+                        **signal,
+                    })
 
                 if ohlc is None or len(ohlc) < 200:
                     failed.append(symbol)
@@ -257,7 +263,7 @@ def scan_stocks(stocks, progress_bar, status_text):
         "Green Candles",
         "Close Price",
         "200 EMA",
-        "Latest Daily Volume",
+        "Latest Volume",
     ]
     result_df = pd.DataFrame(results, columns=columns)
 
@@ -269,15 +275,12 @@ def scan_stocks(stocks, progress_bar, status_text):
     return result_df, sorted(set(failed))
 
 
-# ---------------- Main screen ----------------
-
-if st.button("SCAN ALL NSE SHARES", type="primary"):
+def run_scanner(scanner_name, interval, period, last_date, result_key, failed_key):
     try:
         with st.spinner("NSE shares की list डाउनलोड हो रही है..."):
             nse_stocks = get_nse_stocks()
 
         st.success(f"कुल NSE equity shares: {len(nse_stocks)}")
-
         progress = st.progress(0)
         status = st.empty()
 
@@ -285,102 +288,90 @@ if st.button("SCAN ALL NSE SHARES", type="primary"):
             nse_stocks,
             progress,
             status,
+            interval,
+            period,
+            last_date,
         )
 
-        st.session_state["ema_results"] = results
-        st.session_state["ema_failed"] = failed_symbols
-        status.success("Scanning पूरी हो गई।")
+        st.session_state[result_key] = results
+        st.session_state[failed_key] = failed_symbols
+        status.success(f"{scanner_name} scanning पूरी हो गई।")
 
     except Exception as error:
         st.error(f"स्कैन शुरू नहीं हो पाया: {error}")
 
 
+# ---------------- Daily Scanner ----------------
 
-# ---------------- 1-Hour / 30-Day Close Price History ----------------
+st.subheader("Daily 200 EMA Scanner")
+if st.button("SCAN ALL NSE SHARES - DAILY", type="primary"):
+    run_scanner(
+        "Daily",
+        interval="1d",
+        period="2y",
+        last_date=last_completed_daily_date(),
+        result_key="daily_ema_results",
+        failed_key="daily_ema_failed",
+    )
 
-st.divider()
-st.subheader("किसी शेयर का पिछले 30 दिनों का 1-Hour Close Price")
-st.caption("NSE Symbol डालें, जैसे RELIANCE, TCS, INFY आदि।")
+if "daily_ema_results" in st.session_state:
+    daily_results = st.session_state["daily_ema_results"]
+    daily_failed = st.session_state.get("daily_ema_failed", [])
 
-hourly_symbol = st.text_input(
-    "NSE Symbol",
-    value="",
-    placeholder="उदाहरण: RELIANCE",
-    key="hourly_symbol_input",
-).strip().upper()
+    st.subheader("Daily 200 EMA Signal Shares")
+    st.metric("Daily matching shares", len(daily_results))
 
-if st.button("GET 30 DAYS HOURLY DATA"):
-    if not hourly_symbol:
-        st.warning("पहले NSE Symbol डालें।")
+    if daily_results.empty:
+        st.info("Daily में अभी कोई शेयर आपकी सभी शर्तों से मेल नहीं खाता।")
     else:
-        ticker = hourly_symbol if hourly_symbol.endswith(".NS") else f"{hourly_symbol}.NS"
-        try:
-            with st.spinner(f"{ticker} का 1-Hour डेटा डाउनलोड हो रहा है..."):
-                hourly_data = yf.download(
-                    tickers=ticker,
-                    period="30d",
-                    interval="1h",
-                    auto_adjust=False,
-                    progress=False,
-                    threads=False,
-                )
-
-            if hourly_data is None or hourly_data.empty:
-                st.error("इस Symbol का 1-Hour डेटा नहीं मिला। Symbol जाँचें।")
-            else:
-                if isinstance(hourly_data.columns, pd.MultiIndex):
-                    if ticker in hourly_data.columns.get_level_values(0):
-                        hourly_data = hourly_data[ticker]
-                    elif ticker in hourly_data.columns.get_level_values(1):
-                        hourly_data = hourly_data.xs(ticker, axis=1, level=1)
-
-                if "Close" not in hourly_data.columns:
-                    st.error("डाउनलोड किए गए डेटा में Close Price उपलब्ध नहीं है।")
-                else:
-                    hourly_result = pd.DataFrame({
-                        "Date": pd.to_datetime(hourly_data.index).strftime("%d-%m-%Y"),
-                        "Time": pd.to_datetime(hourly_data.index).strftime("%H:%M"),
-                        "Close Price": pd.to_numeric(
-                            hourly_data["Close"], errors="coerce"
-                        ).values,
-                    }).dropna(subset=["Close Price"])
-
-                    hourly_result["Close Price"] = hourly_result["Close Price"].round(2)
-                    st.success(
-                        f"{hourly_symbol}: {len(hourly_result)} hourly candles मिलीं।"
-                    )
-                    st.dataframe(hourly_result, use_container_width=True, hide_index=True)
-
-                    hourly_csv = hourly_result.to_csv(index=False).encode("utf-8-sig")
-                    st.download_button(
-                        "Download 1-Hour Close Price CSV",
-                        data=hourly_csv,
-                        file_name=f"{hourly_symbol}_30_Days_1H_Close.csv",
-                        mime="text/csv",
-                    )
-        except Exception as error:
-            st.error(f"Hourly डेटा डाउनलोड नहीं हो पाया: {error}")
-
-if "ema_results" in st.session_state:
-    results = st.session_state["ema_results"]
-    failed_symbols = st.session_state.get("ema_failed", [])
-
-    st.divider()
-    st.subheader("200 EMA Green/Red Signal Shares")
-    st.metric("Matching shares", len(results))
-
-    if results.empty:
-        st.info("अभी इस महीने आपकी सभी शर्तों से मेल खाता शेयर नहीं मिला।")
-    else:
-        st.dataframe(results, use_container_width=True, hide_index=True)
-
-        csv_data = results.to_csv(index=False).encode("utf-8-sig")
+        st.dataframe(daily_results, use_container_width=True, hide_index=True)
         st.download_button(
-            "Download CSV (Excel में खुलेगी)",
-            data=csv_data,
-            file_name="NSE_200_EMA_Green_Red_Scanner.csv",
+            "Download Daily CSV",
+            data=daily_results.to_csv(index=False).encode("utf-8-sig"),
+            file_name="NSE_Daily_200_EMA_Scanner.csv",
             mime="text/csv",
         )
 
-    with st.expander(f"Data नहीं मिला / Failed shares ({len(failed_symbols)})"):
-        st.write(failed_symbols)
+    with st.expander(f"Daily Data नहीं मिला / Failed shares ({len(daily_failed)})"):
+        st.write(daily_failed)
+
+
+# ---------------- Weekly Scanner (replaces 30-day 1-Hour section) ----------------
+
+st.divider()
+st.subheader("Weekly 200 EMA Scanner")
+st.caption(
+    "Daily वाले वही नियम, लेकिन 1 Week की candle और 200 Weekly EMA। "
+    "200 EMA की गणना के लिए 5 साल का Weekly data लिया जाएगा।"
+)
+
+if st.button("SCAN ALL NSE SHARES - WEEKLY"):
+    run_scanner(
+        "Weekly",
+        interval="1wk",
+        period="5y",
+        last_date=last_completed_week_start(),
+        result_key="weekly_ema_results",
+        failed_key="weekly_ema_failed",
+    )
+
+if "weekly_ema_results" in st.session_state:
+    weekly_results = st.session_state["weekly_ema_results"]
+    weekly_failed = st.session_state.get("weekly_ema_failed", [])
+
+    st.subheader("Weekly 200 EMA Signal Shares")
+    st.metric("Weekly matching shares", len(weekly_results))
+
+    if weekly_results.empty:
+        st.info("Weekly में अभी कोई शेयर आपकी सभी शर्तों से मेल नहीं खाता।")
+    else:
+        st.dataframe(weekly_results, use_container_width=True, hide_index=True)
+        st.download_button(
+            "Download Weekly CSV",
+            data=weekly_results.to_csv(index=False).encode("utf-8-sig"),
+            file_name="NSE_Weekly_200_EMA_Scanner.csv",
+            mime="text/csv",
+        )
+
+    with st.expander(f"Weekly Data नहीं मिला / Failed shares ({len(weekly_failed)})"):
+        st.write(weekly_failed)
